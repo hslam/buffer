@@ -20,7 +20,8 @@ const (
 	pageSize       = 1024
 )
 
-// Buffers contains buckets for sharding.
+// Buffers pools byte slices by capacity. Requests up to 64 KiB use power-of-two
+// capacities starting at 8 bytes. Larger requests round up to a multiple of the page size.
 type Buffers struct {
 	pageSize int
 	pools    [numPools]*Pool
@@ -43,7 +44,8 @@ func (p *Pool) AlignedSize() int {
 	return p.size
 }
 
-// GetBuffer returns a bytes from the pool with the given size.
+// GetBuffer returns a buffer of the requested length. A nonpositive size
+// returns the full buffer. Reused buffers may contain data from previous use.
 func (p *Pool) GetBuffer(size int) (buf []byte) {
 	buf = p.pool.Get().([]byte)
 	if size > 0 {
@@ -52,11 +54,10 @@ func (p *Pool) GetBuffer(size int) (buf []byte) {
 	return
 }
 
-// PutBuffer frees the bytes to the pool.
+// PutBuffer returns buf to the pool if its capacity matches AlignedSize.
 func (p *Pool) PutBuffer(buf []byte) {
-	buf = buf[:cap(buf)]
-	if cap(buf) >= p.size {
-		p.pool.Put(buf)
+	if cap(buf) == p.size {
+		p.pool.Put(buf[:p.size])
 	}
 }
 
@@ -120,9 +121,18 @@ func (b *Buffers) GetBuffer(size int) []byte {
 	return b.AssignPool(size).GetBuffer(size)
 }
 
-// PutBuffer frees the bytes to the pool.
+// PutBuffer returns buf to the pool for its capacity, if that capacity is a pool size.
 func (b *Buffers) PutBuffer(buf []byte) {
-	b.AssignPool(cap(buf)).PutBuffer(buf)
+	if p := b.poolForReturn(cap(buf)); p != nil {
+		p.PutBuffer(buf)
+	}
+}
+
+func (b *Buffers) poolForReturn(capacity int) *Pool {
+	if capacity > threshold && capacity%b.pageSize != 0 {
+		return nil
+	}
+	return b.AssignPool(capacity)
 }
 
 // assignIndex returns the small-pool index for size. The caller must ensure size <= threshold.

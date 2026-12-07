@@ -15,7 +15,6 @@ func TestAssignPool(t *testing.T) {
 	if buffers.AssignPool(threshold) != buffers.pools[len(buffers.pools)-1] {
 		t.Fatalf("expected size %d to use the last small pool", threshold)
 	}
-	defaultBuffers = NewBuffers(1024)
 	for i := 0; i < 65*1024; i++ {
 		size := i
 		p := AssignPool(size)
@@ -30,6 +29,43 @@ func TestAssignPool(t *testing.T) {
 	}
 }
 
+func TestBuffersRoundTrip(t *testing.T) {
+	for _, page := range []int{1024, 2 * threshold} {
+		bs := NewBuffers(page)
+		for _, size := range []int{threshold/2 + 1, threshold - 1, threshold, threshold + 1} {
+			buf := bs.GetBuffer(size)
+			if size == threshold && cap(buf) != threshold {
+				t.Fatalf("page %d: 64 KiB request returned capacity %d", page, cap(buf))
+			}
+			if bs.poolForReturn(cap(buf)) != bs.AssignPool(size) {
+				t.Fatalf("page %d: buffer with capacity %d should return to the pool for request %d", page, cap(buf), size)
+			}
+			bs.PutBuffer(buf[:0])
+		}
+	}
+}
+
+func TestPoolPutBufferOversized(t *testing.T) {
+	p := NewBuffers(1024).AssignPool(8)
+	buf := make([]byte, 8, 16)
+	if allocs := testing.AllocsPerRun(100, func() { p.PutBuffer(buf) }); allocs != 0 {
+		t.Errorf("discarding an oversized buffer allocated %v times per call", allocs)
+	}
+	if got := cap(p.GetBuffer(0)); got != p.AlignedSize() {
+		t.Errorf("buffer capacity = %d, want %d", got, p.AlignedSize())
+	}
+}
+
+func TestBuffersPutBufferUnaligned(t *testing.T) {
+	bs := NewBuffers(1024)
+	bs.PutBuffer(make([]byte, 70000))
+	for i := range bs.buckets {
+		if len(bs.buckets[i].pools) != 0 {
+			t.Fatalf("returning an unaligned buffer created a pool in bucket %d", i)
+		}
+	}
+}
+
 func BenchmarkAssignPool(b *testing.B) {
 	bs := NewBuffers(1024)
 	for i := 0; i < b.N; i++ {
@@ -40,7 +76,7 @@ func BenchmarkAssignPool(b *testing.B) {
 
 func BenchmarkAssignSizedPool(b *testing.B) {
 	bs := NewBuffers(1024)
-	size := 64 * 1024
+	size := 65 * 1024
 	bs.AssignPool(size)
 	for i := 0; i < b.N; i++ {
 		bs.AssignPool(size)
@@ -51,8 +87,8 @@ func BenchmarkBuffers(b *testing.B) {
 	bs := NewBuffers(1024)
 	for i := 0; i < b.N; i++ {
 		size := i % (64 * 1024)
-		buf := bs.AssignPool(size).GetBuffer(size)
-		bs.AssignPool(size).PutBuffer(buf)
+		buf := bs.GetBuffer(size)
+		bs.PutBuffer(buf)
 	}
 }
 
