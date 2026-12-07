@@ -5,6 +5,7 @@
 package buffer
 
 import (
+	"math/bits"
 	"sync"
 	"unsafe"
 )
@@ -124,39 +125,12 @@ func (b *Buffers) PutBuffer(buf []byte) {
 	b.AssignPool(cap(buf)).PutBuffer(buf)
 }
 
-// assignIndex returns the small-pool index for size, from 0 to thresholdShift - minPoolShift.
-// Update the size cutoffs and indices below when either shift changes.
-func assignIndex(size int) (idx uint) {
-	var t = size
-	switch {
-	case t < 1<<3+1:
+// assignIndex returns the small-pool index for size. The caller must ensure size <= threshold.
+func assignIndex(size int) uint {
+	if size <= 1<<minPoolShift {
 		return 0
-	case t < 1<<4+1:
-		return 1
-	case t < 1<<5+1:
-		return 2
-	case t < 1<<6+1:
-		return 3
-	case t < 1<<7+1:
-		return 4
-	case t < 1<<8+1:
-		return 5
-	case t < 1<<9+1:
-		return 6
-	case t < 1<<10+1:
-		return 7
-	case t < 1<<11+1:
-		return 8
-	case t < 1<<12+1:
-		return 9
-	case t < 1<<13+1:
-		return 10
-	case t < 1<<14+1:
-		return 11
-	case t < 1<<15+1:
-		return 12
 	}
-	return 13
+	return uint(bits.Len(uint(size-1)) - minPoolShift)
 }
 
 // defaultBuffers is the default instance of *Buffers.
