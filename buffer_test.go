@@ -12,6 +12,9 @@ func TestAssignPool(t *testing.T) {
 	if buffers.pageSize != minPageSize {
 		t.Errorf("should be %d, but got %d", minPageSize, buffers.pageSize)
 	}
+	if buffers.AssignPool(threshold) != buffers.pools[len(buffers.pools)-1] {
+		t.Fatalf("expected size %d to use the last small pool", threshold)
+	}
 	defaultBuffers = NewBuffers(1024)
 	for i := 0; i < 65*1024; i++ {
 		size := i

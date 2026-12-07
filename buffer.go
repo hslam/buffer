@@ -10,16 +10,19 @@ import (
 )
 
 const (
-	minPageSize = int(unsafe.Sizeof(int(0)))
-	threshold   = 64 * 1024
-	numBuckets  = 256
-	pageSize    = 1024
+	minPageSize    = int(unsafe.Sizeof(int(0)))
+	minPoolShift   = 3
+	thresholdShift = 16
+	threshold      = 1 << thresholdShift
+	numPools       = thresholdShift - minPoolShift + 1
+	numBuckets     = 256
+	pageSize       = 1024
 )
 
 // Buffers contains buckets for sharding.
 type Buffers struct {
 	pageSize int
-	pools    [61]*Pool
+	pools    [numPools]*Pool
 	buckets  [numBuckets]bucket
 }
 
@@ -60,7 +63,7 @@ func (p *Pool) PutBuffer(buf []byte) {
 func NewBuffers(pageSize int) *Buffers {
 	b := new(Buffers)
 	for i := range b.pools {
-		alignedSize := uint(1) << uint(i+3)
+		alignedSize := uint(1) << uint(i+minPoolShift)
 		b.pools[i] = &Pool{
 			size: int(alignedSize),
 			pool: &sync.Pool{New: func() interface{} {
@@ -81,7 +84,7 @@ func NewBuffers(pageSize int) *Buffers {
 
 // AssignPool assigns a fixed size bytes pool with the given size.
 func (b *Buffers) AssignPool(size int) *Pool {
-	if size < threshold {
+	if size <= threshold {
 		return b.pools[assignIndex(size)]
 	}
 	var alignedSize = size
@@ -121,6 +124,8 @@ func (b *Buffers) PutBuffer(buf []byte) {
 	b.AssignPool(cap(buf)).PutBuffer(buf)
 }
 
+// assignIndex returns the small-pool index for size, from 0 to thresholdShift - minPoolShift.
+// Update the size cutoffs and indices below when either shift changes.
 func assignIndex(size int) (idx uint) {
 	var t = size
 	switch {
