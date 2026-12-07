@@ -4,6 +4,7 @@
 package buffer
 
 import (
+	"sync"
 	"testing"
 )
 
@@ -26,6 +27,50 @@ func TestAssignPool(t *testing.T) {
 			t.Error(len(buf))
 		}
 		PutBuffer(buf)
+	}
+}
+
+func TestBucketInitialization(t *testing.T) {
+	bs := NewBuffers(pageSize)
+	bs.PutBuffer(bs.GetBuffer(threshold))
+	for i := range bs.buckets {
+		if defaultBuffers.buckets[i].pools == nil {
+			t.Fatalf("default bucket %d has no map", i)
+		}
+		if bs.buckets[i].pools != nil {
+			t.Fatalf("new bucket %d already has a map", i)
+		}
+	}
+}
+
+func TestConcurrentAssignPool(t *testing.T) {
+	bs := NewBuffers(pageSize)
+	const first = threshold + pageSize
+	sizes := [2]int{first, first + numBuckets*pageSize}
+	var pools [8]*Pool
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range pools {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			pools[i] = bs.AssignPool(sizes[i%len(sizes)])
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, p := range pools {
+		size := sizes[i%len(sizes)]
+		if p == nil || p.AlignedSize() != size || bs.AssignPool(size) != p {
+			t.Fatalf("concurrent requests for size %d did not retain the same pool", size)
+		}
+	}
+	for i := range bs.buckets {
+		if i != first/pageSize%numBuckets && bs.buckets[i].pools != nil {
+			t.Fatalf("unused bucket %d was initialized", i)
+		}
 	}
 }
 

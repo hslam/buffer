@@ -62,6 +62,7 @@ func (p *Pool) PutBuffer(buf []byte) {
 }
 
 // NewBuffers creates a new Buffers with the given page size.
+// It initializes each large-buffer shard map on first use.
 func NewBuffers(pageSize int) *Buffers {
 	b := new(Buffers)
 	for i := range b.pools {
@@ -72,9 +73,6 @@ func NewBuffers(pageSize int) *Buffers {
 				return make([]byte, alignedSize)
 			}},
 		}
-	}
-	for i := range b.buckets {
-		b.buckets[i].pools = make(map[int]*Pool)
 	}
 	if pageSize < minPageSize {
 		b.pageSize = minPageSize
@@ -116,6 +114,9 @@ func (b *Buffers) AssignPool(size int) *Pool {
 			}},
 			size: alignedSize,
 		}
+		if m.pools == nil {
+			m.pools = make(map[int]*Pool)
+		}
 		m.pools[alignedSize] = p
 	}
 	m.lock.Unlock()
@@ -149,8 +150,15 @@ func assignIndex(size int) uint {
 	return uint(bits.Len(uint(size-1)) - minPoolShift)
 }
 
-// defaultBuffers is the default instance of *Buffers.
-var defaultBuffers = NewBuffers(pageSize)
+var defaultBuffers = newDefaultBuffers()
+
+func newDefaultBuffers() *Buffers {
+	b := NewBuffers(pageSize)
+	for i := range b.buckets {
+		b.buckets[i].pools = make(map[int]*Pool)
+	}
+	return b
+}
 
 // AssignPool assigns a fixed size bytes pool with the given size.
 // It panics if rounding size up to a page boundary would overflow int.
