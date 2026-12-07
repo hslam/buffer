@@ -29,6 +29,27 @@ func TestAssignPool(t *testing.T) {
 	}
 }
 
+func TestAssignPoolAlignmentLimit(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	bs := NewBuffers(1024)
+	lastPage := maxInt - maxInt%bs.pageSize
+	for _, size := range []int{lastPage - 1, lastPage} {
+		if got := bs.AssignPool(size).AlignedSize(); got != lastPage {
+			t.Fatalf("AssignPool(%d) aligned to %d, want %d", size, got, lastPage)
+		}
+	}
+	if got := NewBuffers(maxInt).AssignPool(maxInt - 1).AlignedSize(); got != maxInt {
+		t.Fatalf("expected alignment to max int, got %d", got)
+	}
+
+	defer func() {
+		if got := recover(); got != "buffer: aligned size overflows int" {
+			t.Errorf("expected alignment overflow panic, got %v", got)
+		}
+	}()
+	bs.AssignPool(lastPage + 1)
+}
+
 func TestBuffersRoundTrip(t *testing.T) {
 	for _, page := range []int{1024, 2 * threshold} {
 		bs := NewBuffers(page)

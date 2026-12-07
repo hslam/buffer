@@ -85,13 +85,19 @@ func NewBuffers(pageSize int) *Buffers {
 }
 
 // AssignPool assigns a fixed size bytes pool with the given size.
+// It panics if rounding size up to a page boundary would overflow int.
 func (b *Buffers) AssignPool(size int) *Pool {
 	if size <= threshold {
 		return b.pools[assignIndex(size)]
 	}
 	var alignedSize = size
 	if size%b.pageSize > 0 {
-		alignedSize = size/b.pageSize*b.pageSize + b.pageSize
+		const maxInt = int(^uint(0) >> 1)
+		alignedSize = size / b.pageSize * b.pageSize
+		if alignedSize > maxInt-b.pageSize {
+			panic("buffer: aligned size overflows int")
+		}
+		alignedSize += b.pageSize
 	}
 	m := &b.buckets[alignedSize/b.pageSize%numBuckets]
 	var ok bool
@@ -147,6 +153,7 @@ func assignIndex(size int) uint {
 var defaultBuffers = NewBuffers(pageSize)
 
 // AssignPool assigns a fixed size bytes pool with the given size.
+// It panics if rounding size up to a page boundary would overflow int.
 func AssignPool(size int) *Pool {
 	return defaultBuffers.AssignPool(size)
 }
