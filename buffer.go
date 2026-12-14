@@ -7,6 +7,7 @@ package buffer
 import (
 	"math/bits"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -16,7 +17,8 @@ const (
 	thresholdShift = 16
 	threshold      = 1 << thresholdShift
 	numPools       = thresholdShift - minPoolShift + 1
-	numBuckets     = 256
+	numChunks      = 256
+	poolsPerChunk  = 32
 	pageSize       = 1024
 )
 
@@ -25,13 +27,13 @@ const (
 type Buffers struct {
 	pageSize int
 	pools    [numPools]*Pool
-	buckets  [numBuckets]bucket
+	chunks   [numChunks]unsafe.Pointer // *poolChunk
+	overflow sync.Map                  // aligned size -> *Pool beyond the indexed range
 }
 
-type bucket struct {
-	lock  sync.RWMutex
-	pools map[int]*Pool
-}
+// Each chunk and pool slot is set once and never replaced. If a CAS fails,
+// another caller has already published the pointer we need.
+type poolChunk [poolsPerChunk]unsafe.Pointer // *Pool
 
 // Pool represents a fixed size bytes pool.
 type Pool struct {
@@ -62,17 +64,12 @@ func (p *Pool) PutBuffer(buf []byte) {
 }
 
 // NewBuffers creates a new Buffers with the given page size.
-// It initializes each large-buffer shard map on first use.
+// It allocates large-buffer pool chunks on first use.
 func NewBuffers(pageSize int) *Buffers {
 	b := new(Buffers)
 	for i := range b.pools {
-		alignedSize := uint(1) << uint(i+minPoolShift)
-		b.pools[i] = &Pool{
-			size: int(alignedSize),
-			pool: &sync.Pool{New: func() interface{} {
-				return make([]byte, alignedSize)
-			}},
-		}
+		alignedSize := 1 << uint(i+minPoolShift)
+		b.pools[i] = newPool(alignedSize)
 	}
 	if pageSize < minPageSize {
 		b.pageSize = minPageSize
@@ -97,30 +94,54 @@ func (b *Buffers) AssignPool(size int) *Pool {
 		}
 		alignedSize += b.pageSize
 	}
-	m := &b.buckets[alignedSize/b.pageSize%numBuckets]
-	var ok bool
-	m.lock.RLock()
-	var p *Pool
-	if p, ok = m.pools[alignedSize]; ok {
-		m.lock.RUnlock()
+	return b.largePool(alignedSize, true)
+}
+
+func (b *Buffers) largePool(alignedSize int, create bool) *Pool {
+	// Slot zero is the first page boundary above threshold. With 1 KiB
+	// pages the table covers 65 KiB through 8256 KiB, inclusive.
+	index := (alignedSize - threshold - 1) / b.pageSize
+	if index >= numChunks*poolsPerChunk {
+		if p, ok := b.overflow.Load(alignedSize); ok {
+			return p.(*Pool)
+		}
+		if !create {
+			return nil
+		}
+		p, _ := b.overflow.LoadOrStore(alignedSize, newPool(alignedSize))
+		return p.(*Pool)
+	}
+
+	chunkSlot := &b.chunks[index/poolsPerChunk]
+	chunk := (*poolChunk)(atomic.LoadPointer(chunkSlot))
+	if chunk == nil {
+		if !create {
+			return nil
+		}
+		chunk = new(poolChunk)
+		if !atomic.CompareAndSwapPointer(chunkSlot, nil, unsafe.Pointer(chunk)) {
+			chunk = (*poolChunk)(atomic.LoadPointer(chunkSlot))
+		}
+	}
+
+	slot := &chunk[index%poolsPerChunk]
+	if p := (*Pool)(atomic.LoadPointer(slot)); p != nil || !create {
 		return p
 	}
-	m.lock.RUnlock()
-	m.lock.Lock()
-	if p, ok = m.pools[alignedSize]; !ok {
-		p = &Pool{
-			pool: &sync.Pool{New: func() interface{} {
-				return make([]byte, alignedSize)
-			}},
-			size: alignedSize,
-		}
-		if m.pools == nil {
-			m.pools = make(map[int]*Pool)
-		}
-		m.pools[alignedSize] = p
+	p := newPool(alignedSize)
+	if !atomic.CompareAndSwapPointer(slot, nil, unsafe.Pointer(p)) {
+		return (*Pool)(atomic.LoadPointer(slot))
 	}
-	m.lock.Unlock()
 	return p
+}
+
+func newPool(alignedSize int) *Pool {
+	return &Pool{
+		size: alignedSize,
+		pool: &sync.Pool{New: func() interface{} {
+			return make([]byte, alignedSize)
+		}},
+	}
 }
 
 // GetBuffer returns a bytes from the pool with the given size.
@@ -128,7 +149,7 @@ func (b *Buffers) GetBuffer(size int) []byte {
 	return b.AssignPool(size).GetBuffer(size)
 }
 
-// PutBuffer returns buf to the pool for its capacity, if that capacity is a pool size.
+// PutBuffer returns buf to an existing pool with matching capacity, if any.
 func (b *Buffers) PutBuffer(buf []byte) {
 	if p := b.poolForReturn(cap(buf)); p != nil {
 		p.PutBuffer(buf)
@@ -136,10 +157,13 @@ func (b *Buffers) PutBuffer(buf []byte) {
 }
 
 func (b *Buffers) poolForReturn(capacity int) *Pool {
-	if capacity > threshold && capacity%b.pageSize != 0 {
+	if capacity <= threshold {
+		return b.pools[assignIndex(capacity)]
+	}
+	if capacity%b.pageSize != 0 {
 		return nil
 	}
-	return b.AssignPool(capacity)
+	return b.largePool(capacity, false)
 }
 
 // assignIndex returns the small-pool index for size. The caller must ensure size <= threshold.
@@ -154,8 +178,10 @@ var defaultBuffers = newDefaultBuffers()
 
 func newDefaultBuffers() *Buffers {
 	b := NewBuffers(pageSize)
-	for i := range b.buckets {
-		b.buckets[i].pools = make(map[int]*Pool)
+	// Preallocate the default index in one block. Pools are still lazy.
+	chunks := new([numChunks]poolChunk)
+	for i := range b.chunks {
+		b.chunks[i] = unsafe.Pointer(&chunks[i])
 	}
 	return b
 }
@@ -171,7 +197,7 @@ func GetBuffer(size int) []byte {
 	return defaultBuffers.GetBuffer(size)
 }
 
-// PutBuffer frees the bytes to the pool.
+// PutBuffer returns buf to an existing pool with matching capacity, if any.
 func PutBuffer(buf []byte) {
 	defaultBuffers.PutBuffer(buf)
 }

@@ -30,15 +30,15 @@ func TestAssignPool(t *testing.T) {
 	}
 }
 
-func TestBucketInitialization(t *testing.T) {
+func TestChunkInitialization(t *testing.T) {
 	bs := NewBuffers(pageSize)
 	bs.PutBuffer(bs.GetBuffer(threshold))
-	for i := range bs.buckets {
-		if defaultBuffers.buckets[i].pools == nil {
-			t.Fatalf("default bucket %d has no map", i)
+	for i := range bs.chunks {
+		if defaultBuffers.chunks[i] == nil {
+			t.Fatalf("default chunk %d is missing", i)
 		}
-		if bs.buckets[i].pools != nil {
-			t.Fatalf("new bucket %d already has a map", i)
+		if bs.chunks[i] != nil {
+			t.Fatalf("new chunk %d already exists", i)
 		}
 	}
 }
@@ -46,8 +46,13 @@ func TestBucketInitialization(t *testing.T) {
 func TestConcurrentAssignPool(t *testing.T) {
 	bs := NewBuffers(pageSize)
 	const first = threshold + pageSize
-	sizes := [2]int{first, first + numBuckets*pageSize}
-	var pools [8]*Pool
+	sizes := [...]int{
+		first,
+		first + pageSize,
+		first + poolsPerChunk*pageSize,
+		first + numChunks*poolsPerChunk*pageSize,
+	}
+	var pools [4 * len(sizes)]*Pool
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for i := range pools {
@@ -67,9 +72,31 @@ func TestConcurrentAssignPool(t *testing.T) {
 			t.Fatalf("concurrent requests for size %d did not retain the same pool", size)
 		}
 	}
-	for i := range bs.buckets {
-		if i != first/pageSize%numBuckets && bs.buckets[i].pools != nil {
-			t.Fatalf("unused bucket %d was initialized", i)
+	for i := range bs.chunks {
+		if i > 1 && bs.chunks[i] != nil {
+			t.Fatalf("unused chunk %d was initialized", i)
+		}
+	}
+}
+
+func TestAssignPoolTableBoundary(t *testing.T) {
+	for _, page := range []int{pageSize, 2 * threshold} {
+		bs := NewBuffers(page)
+		last := (threshold/page + numChunks*poolsPerChunk) * page
+		for _, capacity := range []int{last, last + page} {
+			p := bs.AssignPool(capacity - 1)
+			if p.AlignedSize() != capacity || bs.poolForReturn(capacity) != p {
+				t.Fatalf("page %d: capacity %d did not reuse its pool", page, capacity)
+			}
+		}
+		if bs.chunks[numChunks-1] == nil {
+			t.Fatal("last chunk was not initialized")
+		}
+		if _, ok := bs.overflow.Load(last); ok {
+			t.Fatal("last indexed capacity used the overflow map")
+		}
+		if _, ok := bs.overflow.Load(last + page); !ok {
+			t.Fatal("first capacity past the table was not stored")
 		}
 	}
 }
@@ -125,10 +152,33 @@ func TestPoolPutBufferOversized(t *testing.T) {
 func TestBuffersPutBufferUnaligned(t *testing.T) {
 	bs := NewBuffers(1024)
 	bs.PutBuffer(make([]byte, 70000))
-	for i := range bs.buckets {
-		if len(bs.buckets[i].pools) != 0 {
-			t.Fatalf("returning an unaligned buffer created a pool in bucket %d", i)
+	for i := range bs.chunks {
+		if bs.chunks[i] != nil {
+			t.Fatalf("returning an unaligned buffer created a pool in chunk %d", i)
 		}
+	}
+}
+
+func TestBuffersPutBufferDoesNotCreatePool(t *testing.T) {
+	const page = 8
+	const first = threshold + page
+	bs := NewBuffers(page)
+
+	bs.PutBuffer(make([]byte, first))
+	if bs.chunks[0] != nil {
+		t.Error("returning an unknown capacity created a chunk")
+	}
+
+	bs.AssignPool(first)
+	bs.PutBuffer(make([]byte, first+page))
+	if bs.poolForReturn(first+page) != nil {
+		t.Error("returning an unknown capacity created a pool in an existing chunk")
+	}
+
+	const overflow = first + numChunks*poolsPerChunk*page
+	bs.PutBuffer(make([]byte, overflow))
+	if _, ok := bs.overflow.Load(overflow); ok {
+		t.Error("returning an unknown capacity created an overflow pool")
 	}
 }
 
@@ -155,6 +205,30 @@ func BenchmarkBuffers(b *testing.B) {
 		size := i % (64 * 1024)
 		buf := bs.GetBuffer(size)
 		bs.PutBuffer(buf)
+	}
+}
+
+func BenchmarkBuffersParallel(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"4KiB", 4 << 10},
+		{"64KiB", 64 << 10},
+		{"128KiB", 128 << 10},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			bs := NewBuffers(pageSize)
+			bs.PutBuffer(bs.GetBuffer(tc.size))
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					buf := bs.GetBuffer(tc.size)
+					bs.PutBuffer(buf)
+				}
+			})
+		})
 	}
 }
 
