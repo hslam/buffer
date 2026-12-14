@@ -79,24 +79,46 @@ func TestConcurrentAssignPool(t *testing.T) {
 	}
 }
 
-func TestAssignPoolTableBoundary(t *testing.T) {
-	for _, page := range []int{pageSize, 2 * threshold} {
+func TestAssignPoolPageSizes(t *testing.T) {
+	const slots = numChunks * poolsPerChunk
+	// A 1500-byte page does not divide the small-pool threshold evenly.
+	for _, page := range []int{minPageSize, 512, pageSize, 1500, 4096, threshold, 2 * threshold} {
 		bs := NewBuffers(page)
-		last := (threshold/page + numChunks*poolsPerChunk) * page
-		for _, capacity := range []int{last, last + page} {
-			p := bs.AssignPool(capacity - 1)
-			if p.AlignedSize() != capacity || bs.poolForReturn(capacity) != p {
-				t.Fatalf("page %d: capacity %d did not reuse its pool", page, capacity)
+		firstAlignedSize := (threshold/page + 1) * page
+
+		// Create every pool, including two overflow entries, with an unaligned request.
+		pools := make([]*Pool, slots+2)
+		for i := range pools {
+			alignedSize := firstAlignedSize + i*page
+			pools[i] = bs.AssignPool(alignedSize - 1)
+		}
+		for i, chunk := range bs.chunks {
+			if chunk == nil {
+				t.Fatalf("page %d: chunk %d was not initialized", page, i)
 			}
 		}
-		if bs.chunks[numChunks-1] == nil {
-			t.Fatal("last chunk was not initialized")
-		}
-		if _, ok := bs.overflow.Load(last); ok {
-			t.Fatal("last indexed capacity used the overflow map")
-		}
-		if _, ok := bs.overflow.Load(last + page); !ok {
-			t.Fatal("first capacity past the table was not stored")
+
+		firstSize := threshold + 1
+		for i, p := range pools {
+			alignedSize := firstAlignedSize + i*page
+			if got := p.AlignedSize(); got != alignedSize {
+				t.Fatalf("page %d, index %d: got capacity %d, want %d", page, i, got, alignedSize)
+			}
+			for _, size := range []int{firstSize, alignedSize - 1, alignedSize} {
+				if bs.AssignPool(size) != p {
+					t.Fatalf("page %d: request %d did not reuse the pool for capacity %d", page, size, alignedSize)
+				}
+			}
+			if bs.poolForReturn(alignedSize-1) != nil {
+				t.Fatalf("page %d: unexpected pool for unaligned capacity %d", page, alignedSize-1)
+			}
+			if bs.poolForReturn(alignedSize) != p {
+				t.Fatalf("page %d: capacity %d did not return to its pool", page, alignedSize)
+			}
+			if _, ok := bs.overflow.Load(alignedSize); ok != (i >= slots) {
+				t.Fatalf("page %d, index %d: unexpected overflow placement for capacity %d", page, i, alignedSize)
+			}
+			firstSize = alignedSize + 1
 		}
 	}
 }
