@@ -23,7 +23,15 @@ const (
 )
 
 // Buffers pools byte slices by capacity. Requests up to 64 KiB use power-of-two
-// capacities starting at 8 bytes. Larger requests round up to a multiple of the page size.
+// capacities starting at 8 bytes. For larger requests, Buffers rounds the
+// capacity up to a multiple of the page size.
+//
+// A two-level table indexes 8192 consecutive page-aligned capacities,
+// starting at the first multiple of the page size above 64 KiB.
+// The package-level functions use 1 KiB pages, so the table covers
+// capacities from 65 KiB through 8256 KiB. With 128 KiB pages, it covers
+// 128 KiB through 1 GiB. Pools for capacities beyond the table's range
+// are stored in a sync.Map.
 type Buffers struct {
 	pageSize int
 	pools    [numPools]*Pool
@@ -63,8 +71,10 @@ func (p *Pool) PutBuffer(buf []byte) {
 	}
 }
 
-// NewBuffers creates a new Buffers with the given page size.
-// It allocates large-buffer pool chunks on first use.
+// NewBuffers returns a Buffers instance with the given page size in bytes.
+// It raises pageSize to the size of an int (4 or 8 bytes) if necessary.
+// Larger pages extend the indexed range but can leave more unused capacity
+// in buffers larger than 64 KiB. Each index chunk is allocated on first use.
 func NewBuffers(pageSize int) *Buffers {
 	b := new(Buffers)
 	for i := range b.pools {
@@ -98,8 +108,7 @@ func (b *Buffers) AssignPool(size int) *Pool {
 }
 
 func (b *Buffers) largePool(alignedSize int, create bool) *Pool {
-	// Slot zero is the first page boundary above threshold. With 1 KiB
-	// pages the table covers 65 KiB through 8256 KiB, inclusive.
+	// Subtract one so the first page boundary above threshold maps to slot zero.
 	index := (alignedSize - threshold - 1) / b.pageSize
 	if index >= numChunks*poolsPerChunk {
 		if p, ok := b.overflow.Load(alignedSize); ok {
