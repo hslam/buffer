@@ -1,3 +1,3 @@
 module github.com/hslam/buffer
 
-go 1.15
+go 1.17

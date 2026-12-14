@@ -46,7 +46,7 @@ type poolChunk [poolsPerChunk]unsafe.Pointer // *Pool
 // Pool represents a fixed size bytes pool.
 type Pool struct {
 	size int
-	pool *sync.Pool
+	pool *sync.Pool // stores *byte to avoid allocating a slice header on each Put
 }
 
 // AlignedSize returns the aligned size.
@@ -57,7 +57,7 @@ func (p *Pool) AlignedSize() int {
 // GetBuffer returns a buffer of the requested length. A nonpositive size
 // returns the full buffer. Reused buffers may contain data from previous use.
 func (p *Pool) GetBuffer(size int) (buf []byte) {
-	buf = p.pool.Get().([]byte)
+	buf = unsafe.Slice(p.pool.Get().(*byte), p.size)
 	if size > 0 {
 		buf = buf[:size]
 	}
@@ -67,7 +67,9 @@ func (p *Pool) GetBuffer(size int) (buf []byte) {
 // PutBuffer returns buf to the pool if its capacity matches AlignedSize.
 func (p *Pool) PutBuffer(buf []byte) {
 	if cap(buf) == p.size {
-		p.pool.Put(buf[:p.size])
+		// Callers may return buf[:0]. Restore the length before taking &buf[0].
+		buf = buf[:p.size]
+		p.pool.Put(&buf[0])
 	}
 }
 
@@ -148,7 +150,8 @@ func newPool(alignedSize int) *Pool {
 	return &Pool{
 		size: alignedSize,
 		pool: &sync.Pool{New: func() interface{} {
-			return make([]byte, alignedSize)
+			buf := make([]byte, alignedSize)
+			return &buf[0]
 		}},
 	}
 }

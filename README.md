@@ -10,6 +10,9 @@ Package buffer implements a variable-sized bytes pool.
 ## Get started
 
 ### Install
+
+Requires Go 1.17 or later.
+
 ```
 go get github.com/hslam/buffer
 ```
@@ -54,17 +57,24 @@ func main() {
 ```
 
 ### Benchmark
-go test -bench=. -benchmem -benchtime=10s -timeout 30m
-```
+
+```console
+$ go version
+go version go1.26.3 darwin/arm64
+$ go test -bench=. -benchmem -benchtime=10s -timeout 30m
 goos: darwin
-goarch: amd64
+goarch: arm64
 pkg: github.com/hslam/buffer
-BenchmarkAssignPool-8        	1000000000	         4.507 ns/op	       0 B/op	       0 allocs/op
-BenchmarkAssignSizedPool-8   	699822374	        16.72 ns/op	       0 B/op	       0 allocs/op
-BenchmarkBuffers-8           	254406498	        46.63 ns/op	      24 B/op	       1 allocs/op
-BenchmarkSizedBuffer-8       	302837005	        39.32 ns/op	      24 B/op	       1 allocs/op
+cpu: Apple M5 Pro
+BenchmarkAssignPool-15              1000000000  0.9080 ns/op  0 B/op  0 allocs/op
+BenchmarkAssignSizedPool-15         1000000000   2.193 ns/op  0 B/op  0 allocs/op
+BenchmarkBuffers-15                 1000000000   6.678 ns/op  0 B/op  0 allocs/op
+BenchmarkBuffersParallel/4KiB-15    1000000000  0.6932 ns/op  0 B/op  0 allocs/op
+BenchmarkBuffersParallel/64KiB-15   1000000000  0.5676 ns/op  0 B/op  0 allocs/op
+BenchmarkBuffersParallel/128KiB-15  1000000000  0.7492 ns/op  0 B/op  0 allocs/op
+BenchmarkSizedBuffer-15             1000000000   4.607 ns/op  0 B/op  0 allocs/op
 PASS
-ok  	github.com/hslam/buffer	51.466s
+ok  github.com/hslam/buffer  19.657s
 ```
 
 ## License

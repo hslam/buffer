@@ -160,6 +160,17 @@ func TestBuffersRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPoolPutBufferZeroLength(t *testing.T) {
+	p := newPool(8)
+	// The buffer starts inside a larger allocation and has a limited capacity.
+	raw := make([]byte, 16)
+	p.PutBuffer(raw[1:1:9])
+	got := p.GetBuffer(0)
+	if len(got) != 8 || cap(got) != 8 {
+		t.Fatalf("got len %d, cap %d, want both 8", len(got), cap(got))
+	}
+}
+
 func TestPoolPutBufferOversized(t *testing.T) {
 	p := NewBuffers(1024).AssignPool(8)
 	buf := make([]byte, 8, 16)

@@ -1,0 +1,20 @@
+// Copyright (c) 2021 Meng Huang (mhboy@outlook.com)
+// This package is licensed under a MIT license that can be found in the LICENSE file.
+
+//go:build !race
+
+package buffer
+
+import "testing"
+
+// The race detector makes sync.Pool randomly discard buffers.
+func TestPoolReuseAllocs(t *testing.T) {
+	p := NewBuffers(pageSize).AssignPool(64 << 10)
+	allocs := testing.AllocsPerRun(1000, func() {
+		buf := p.GetBuffer(0)
+		p.PutBuffer(buf[:0])
+	})
+	if allocs != 0 {
+		t.Fatalf("reusing a buffer allocated %v times per round trip", allocs)
+	}
+}
