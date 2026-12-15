@@ -107,7 +107,7 @@ func TestConcurrentAssignPool(t *testing.T) {
 func TestAssignPoolPageSizes(t *testing.T) {
 	const slots = numChunks * poolsPerChunk
 	// A 1500-byte page does not divide the small-pool threshold evenly.
-	for _, page := range []int{minPageSize, 512, pageSize, 1500, 4096, threshold, 2 * threshold} {
+	for _, page := range []int{minPageSize, 512, pageSize - 1, pageSize, pageSize + 1, 1500, 4096, threshold, 2 * threshold} {
 		bs := NewBuffers(page)
 		firstAlignedSize := (threshold/page + 1) * page
 
@@ -140,6 +140,12 @@ func TestAssignPoolPageSizes(t *testing.T) {
 			if bs.largePoolForReturn(alignedSize) != p {
 				t.Fatalf("page %d: capacity %d did not return to its pool", page, alignedSize)
 			}
+			if i < slots {
+				chunk := (*poolChunk)(bs.chunks[i/poolsPerChunk])
+				if (*Pool)(chunk[i%poolsPerChunk]) != p {
+					t.Fatalf("page %d: expected capacity %d at index %d", page, alignedSize, i)
+				}
+			}
 			if _, ok := bs.overflow.Load(alignedSize); ok != (i >= slots) {
 				t.Fatalf("page %d, index %d: unexpected overflow placement for capacity %d", page, i, alignedSize)
 			}
@@ -149,31 +155,53 @@ func TestAssignPoolPageSizes(t *testing.T) {
 }
 
 func TestAssignPoolAlignmentLimit(t *testing.T) {
+	for page := minPageSize; page > 0; page <<= 1 {
+		testAssignPoolAlignmentLimit(t, page-1)
+		testAssignPoolAlignmentLimit(t, page)
+		testAssignPoolAlignmentLimit(t, page+1)
+	}
+	testAssignPoolAlignmentLimit(t, 1500)
+	testAssignPoolAlignmentLimit(t, int(^uint(0)>>1))
+}
+
+func testAssignPoolAlignmentLimit(t *testing.T, page int) {
+	t.Helper()
 	maxInt := int(^uint(0) >> 1)
-	bs := NewBuffers(1024)
+	bs := NewBuffers(page)
 	lastPage := maxInt - maxInt%bs.pageSize
 	for _, size := range []int{lastPage - 1, lastPage} {
 		if got := bs.AssignPool(size).AlignedSize(); got != lastPage {
-			t.Fatalf("AssignPool(%d) aligned to %d, want %d", size, got, lastPage)
+			t.Fatalf("page %d: AssignPool(%d) aligned to %d, want %d", page, size, got, lastPage)
 		}
 	}
-	if got := NewBuffers(maxInt).AssignPool(maxInt - 1).AlignedSize(); got != maxInt {
-		t.Fatalf("expected alignment to max int, got %d", got)
+	if lastPage == maxInt {
+		return
+	}
+	if bs.largePoolForReturn(lastPage+1) != nil {
+		t.Fatalf("page %d: accepted unaligned capacity %d", page, lastPage+1)
 	}
 
-	defer func() {
-		if got := recover(); got != "buffer: aligned size overflows int" {
-			t.Errorf("expected alignment overflow panic, got %v", got)
-		}
-	}()
-	bs.AssignPool(lastPage + 1)
+	checkOverflow := func(name string, call func()) {
+		t.Helper()
+		defer func() {
+			if got := recover(); got != "buffer: aligned size overflows int" {
+				t.Errorf("page %d: expected %s to panic on alignment overflow, got %v", page, name, got)
+			}
+		}()
+		call()
+	}
+	checkOverflow("AssignPool", func() { bs.AssignPool(lastPage + 1) })
+	checkOverflow("GetBuffer", func() { bs.GetBuffer(lastPage + 1) })
 }
 
 func TestBuffersRoundTrip(t *testing.T) {
-	for _, page := range []int{1024, 2 * threshold} {
+	for _, page := range []int{1024, 1500, 2 * threshold} {
 		bs := NewBuffers(page)
 		for _, size := range []int{threshold/2 + 1, threshold - 1, threshold, threshold + 1} {
 			buf := bs.GetBuffer(size)
+			if len(buf) != size {
+				t.Fatalf("page %d: got length %d, want %d", page, len(buf), size)
+			}
 			if size == threshold && cap(buf) != threshold {
 				t.Fatalf("page %d: 64 KiB request returned capacity %d", page, cap(buf))
 			}

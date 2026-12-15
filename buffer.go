@@ -33,10 +33,11 @@ const (
 // 128 KiB through 1 GiB. Pools for capacities beyond the table's range
 // are stored in a sync.Map.
 type Buffers struct {
-	pageSize int
-	pools    [numPools]*Pool
-	chunks   [numChunks]unsafe.Pointer // *poolChunk
-	overflow sync.Map                  // aligned size -> *Pool beyond the indexed range
+	pageSize  int
+	pageShift uint // zero for page sizes that aren't powers of two
+	pools     [numPools]*Pool
+	chunks    [numChunks]unsafe.Pointer // *poolChunk
+	overflow  sync.Map                  // aligned size -> *Pool beyond the indexed range
 }
 
 // Each chunk and pool slot is set once and never replaced. If a CAS fails,
@@ -88,6 +89,9 @@ func NewBuffers(pageSize int) *Buffers {
 		pageSize = minPageSize
 	}
 	b := &Buffers{pageSize: pageSize}
+	if pageSize&(pageSize-1) == 0 {
+		b.pageShift = uint(bits.TrailingZeros64(uint64(pageSize)))
+	}
 	entries := new([numPools]poolEntry)
 	for i := range b.pools {
 		b.pools[i] = entries[i].initPool(smallPoolConfigs[i])
@@ -101,21 +105,42 @@ func (b *Buffers) AssignPool(size int) *Pool {
 	if size <= threshold {
 		return b.pools[assignIndex(size)]
 	}
-	var alignedSize = size
-	if size%b.pageSize > 0 {
-		const maxInt = int(^uint(0) >> 1)
-		alignedSize = size / b.pageSize * b.pageSize
-		if alignedSize > maxInt-b.pageSize {
-			panic("buffer: aligned size overflows int")
-		}
-		alignedSize += b.pageSize
-	}
-	return b.largePool(alignedSize, true)
+	return b.largePool(size, true)
 }
 
-func (b *Buffers) largePool(alignedSize int, create bool) *Pool {
+// largePool rounds requests up to a page boundary. When create is false,
+// size must be the exact capacity of an existing pool.
+func (b *Buffers) largePool(size int, create bool) *Pool {
+	const maxInt = int(^uint(0) >> 1)
+	alignedSize := size
 	// Subtract one so the first page boundary above threshold maps to slot zero.
-	index := (alignedSize - threshold - 1) / b.pageSize
+	var index int
+	if shift := b.pageShift; shift != 0 {
+		mask := b.pageSize - 1
+		if create {
+			// Adding the mask can overflow before we clear the low bits.
+			if size > maxInt-mask {
+				panic("buffer: aligned size overflows int")
+			}
+			alignedSize = (size + mask) &^ mask
+		} else if size&mask != 0 {
+			return nil
+		}
+		index = (alignedSize - threshold - 1) >> shift
+	} else {
+		if size%b.pageSize != 0 {
+			if !create {
+				return nil
+			}
+			// Round down first so we can check whether the next page fits.
+			alignedSize = size / b.pageSize * b.pageSize
+			if alignedSize > maxInt-b.pageSize {
+				panic("buffer: aligned size overflows int")
+			}
+			alignedSize += b.pageSize
+		}
+		index = (alignedSize - threshold - 1) / b.pageSize
+	}
 	if index >= numChunks*poolsPerChunk {
 		if p, ok := b.overflow.Load(alignedSize); ok {
 			return p.(*Pool)
@@ -191,7 +216,7 @@ func (b *Buffers) GetBuffer(size int) []byte {
 	if size <= threshold {
 		return b.pools[assignIndex(size)].GetBuffer(size)
 	}
-	return b.AssignPool(size).GetBuffer(size)
+	return b.largePool(size, true).GetBuffer(size)
 }
 
 // PutBuffer returns buf to an existing pool with matching capacity, if any.
@@ -208,9 +233,6 @@ func (b *Buffers) PutBuffer(buf []byte) {
 }
 
 func (b *Buffers) largePoolForReturn(capacity int) *Pool {
-	if capacity%b.pageSize != 0 {
-		return nil
-	}
 	return b.largePool(capacity, false)
 }
 
