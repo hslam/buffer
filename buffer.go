@@ -121,11 +121,12 @@ func (b *Buffers) AssignPool(size int) *Pool {
 	if size <= threshold {
 		return b.pools[assignIndex(size)]
 	}
+	if uint(size-1) >= b.fastLimit {
+		return b.overflowPool(size)
+	}
 	index := b.largePoolIndex(size)
-	if uint(size-1) < b.fastLimit {
-		if p := b.lookupLargePool(index); p != nil {
-			return p
-		}
+	if p := b.lookupLargePool(index); p != nil {
+		return p
 	}
 	return b.largePool(index)
 }
@@ -151,7 +152,28 @@ func (b *Buffers) lookupLargePool(index uint) *Pool {
 	return (*Pool)(atomic.LoadPointer(&chunk[index%poolsPerChunk]))
 }
 
-// largePool finds or creates a pool for an empty slot or an index beyond the table.
+// overflowPool handles sizes beyond fastLimit without a table index.
+// The caller must ensure size > threshold and uint(size-1) >= b.fastLimit.
+func (b *Buffers) overflowPool(size int) *Pool {
+	const maxInt = int(^uint(0) >> 1)
+	var alignedSize int
+	if b.pageShift != 0 {
+		alignedSize = (size - 1) &^ (b.pageSize - 1)
+	} else {
+		alignedSize = int(uint(size-1)/uint(b.pageSize)) * b.pageSize
+	}
+	if alignedSize > maxInt-b.pageSize {
+		panic("buffer: aligned size overflows int")
+	}
+	alignedSize += b.pageSize
+	if p, ok := b.overflow.Load(alignedSize); ok {
+		return p.(*Pool)
+	}
+	p, _ := b.overflow.LoadOrStore(alignedSize, newPool(alignedSize))
+	return p.(*Pool)
+}
+
+// largePool finds or creates a pool for an empty indexed slot.
 func (b *Buffers) largePool(index uint) *Pool {
 	const maxInt = int(^uint(0) >> 1)
 	// The page starts at or before size-1, but its end may overflow int.
@@ -160,14 +182,6 @@ func (b *Buffers) largePool(index uint) *Pool {
 		panic("buffer: aligned size overflows int")
 	}
 	alignedSize += b.pageSize
-	if index >= numChunks*poolsPerChunk {
-		if p, ok := b.overflow.Load(alignedSize); ok {
-			return p.(*Pool)
-		}
-		p, _ := b.overflow.LoadOrStore(alignedSize, newPool(alignedSize))
-		return p.(*Pool)
-	}
-
 	chunkSlot := &b.chunks[index/poolsPerChunk]
 	chunk := (*poolChunk)(atomic.LoadPointer(chunkSlot))
 	if chunk == nil {
@@ -229,11 +243,11 @@ func (b *Buffers) GetBuffer(size int) []byte {
 	if size <= threshold {
 		return b.pools[assignIndex(size)].GetBuffer(size)
 	}
-	index := b.largePoolIndex(size)
-	var p *Pool
-	if uint(size-1) < b.fastLimit {
-		p = b.lookupLargePool(index)
+	if uint(size-1) >= b.fastLimit {
+		return b.overflowPool(size).GetBuffer(size)
 	}
+	index := b.largePoolIndex(size)
+	p := b.lookupLargePool(index)
 	if p == nil {
 		p = b.largePool(index)
 	}
