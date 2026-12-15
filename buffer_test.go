@@ -4,6 +4,7 @@
 package buffer
 
 import (
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -109,10 +110,10 @@ func TestAssignPoolPageSizes(t *testing.T) {
 					t.Fatalf("page %d: request %d did not reuse the pool for capacity %d", page, size, alignedSize)
 				}
 			}
-			if bs.poolForReturn(alignedSize-1) != nil {
+			if bs.largePoolForReturn(alignedSize-1) != nil {
 				t.Fatalf("page %d: unexpected pool for unaligned capacity %d", page, alignedSize-1)
 			}
-			if bs.poolForReturn(alignedSize) != p {
+			if bs.largePoolForReturn(alignedSize) != p {
 				t.Fatalf("page %d: capacity %d did not return to its pool", page, alignedSize)
 			}
 			if _, ok := bs.overflow.Load(alignedSize); ok != (i >= slots) {
@@ -152,7 +153,13 @@ func TestBuffersRoundTrip(t *testing.T) {
 			if size == threshold && cap(buf) != threshold {
 				t.Fatalf("page %d: 64 KiB request returned capacity %d", page, cap(buf))
 			}
-			if bs.poolForReturn(cap(buf)) != bs.AssignPool(size) {
+			var p *Pool
+			if cap(buf) <= threshold {
+				p = bs.pools[assignIndex(cap(buf))]
+			} else {
+				p = bs.largePoolForReturn(cap(buf))
+			}
+			if p != bs.AssignPool(size) {
 				t.Fatalf("page %d: buffer with capacity %d should return to the pool for request %d", page, cap(buf), size)
 			}
 			bs.PutBuffer(buf[:0])
@@ -193,6 +200,10 @@ func TestBuffersPutBufferUnaligned(t *testing.T) {
 }
 
 func TestBuffersPutBufferDoesNotCreatePool(t *testing.T) {
+	var empty Buffers
+	empty.PutBuffer(nil)
+	empty.PutBuffer(make([]byte, 8))
+
 	const page = 8
 	const first = threshold + page
 	bs := NewBuffers(page)
@@ -204,7 +215,7 @@ func TestBuffersPutBufferDoesNotCreatePool(t *testing.T) {
 
 	bs.AssignPool(first)
 	bs.PutBuffer(make([]byte, first+page))
-	if bs.poolForReturn(first+page) != nil {
+	if bs.largePoolForReturn(first+page) != nil {
 		t.Error("returning an unknown capacity created a pool in an existing chunk")
 	}
 
@@ -213,6 +224,23 @@ func TestBuffersPutBufferDoesNotCreatePool(t *testing.T) {
 	if _, ok := bs.overflow.Load(overflow); ok {
 		t.Error("returning an unknown capacity created an overflow pool")
 	}
+}
+
+var buffersSink *Buffers
+
+func BenchmarkNewBuffers(b *testing.B) {
+	b.Run("Local", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			runtime.KeepAlive(NewBuffers(pageSize))
+		}
+	})
+	b.Run("Retained", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			buffersSink = NewBuffers(pageSize)
+		}
+	})
 }
 
 func BenchmarkAssignPool(b *testing.B) {

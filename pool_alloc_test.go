@@ -18,3 +18,14 @@ func TestPoolReuseAllocs(t *testing.T) {
 		t.Fatalf("reusing a buffer allocated %v times per round trip", allocs)
 	}
 }
+
+func TestBuffersReuseSmallPool(t *testing.T) {
+	bs := NewBuffers(2 * threshold)
+	allocs := testing.AllocsPerRun(1000, func() {
+		buf := bs.GetBuffer(threshold/2 + 1)
+		bs.PutBuffer(buf[:0])
+	})
+	if allocs != 0 {
+		t.Fatalf("reusing a 64 KiB buffer allocated %v times per round trip", allocs)
+	}
+}

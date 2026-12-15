@@ -22,9 +22,9 @@ const (
 	pageSize       = 1024
 )
 
-// Buffers pools byte slices by capacity. Requests up to 64 KiB use power-of-two
-// capacities starting at 8 bytes. For larger requests, Buffers rounds the
-// capacity up to a multiple of the page size.
+// Buffers pools byte slices by capacity. Use NewBuffers to initialize it.
+// Requests up to 64 KiB use power-of-two capacities starting at 8 bytes.
+// For larger requests, Buffers rounds the capacity up to a multiple of the page size.
 //
 // A two-level table indexes 8192 consecutive page-aligned capacities,
 // starting at the first multiple of the page size above 64 KiB.
@@ -78,15 +78,13 @@ func (p *Pool) PutBuffer(buf []byte) {
 // Larger pages extend the indexed range but can leave more unused capacity
 // in buffers larger than 64 KiB. Each index chunk is allocated on first use.
 func NewBuffers(pageSize int) *Buffers {
-	b := new(Buffers)
+	if pageSize < minPageSize {
+		pageSize = minPageSize
+	}
+	b := &Buffers{pageSize: pageSize}
 	for i := range b.pools {
 		alignedSize := 1 << uint(i+minPoolShift)
 		b.pools[i] = newPool(alignedSize)
-	}
-	if pageSize < minPageSize {
-		b.pageSize = minPageSize
-	} else {
-		b.pageSize = pageSize
 	}
 	return b
 }
@@ -147,31 +145,42 @@ func (b *Buffers) largePool(alignedSize int, create bool) *Pool {
 }
 
 func newPool(alignedSize int) *Pool {
-	return &Pool{
-		size: alignedSize,
-		pool: &sync.Pool{New: func() interface{} {
-			buf := make([]byte, alignedSize)
-			return &buf[0]
-		}},
+	// Allocate both objects together. Copies of Pool still share the same sync.Pool.
+	entry := new(struct {
+		p     Pool
+		cache sync.Pool
+	})
+	entry.p.size = alignedSize
+	entry.p.pool = &entry.cache
+	entry.cache.New = func() interface{} {
+		buf := make([]byte, alignedSize)
+		return &buf[0]
 	}
+	return &entry.p
 }
 
 // GetBuffer returns a bytes from the pool with the given size.
 func (b *Buffers) GetBuffer(size int) []byte {
+	if size <= threshold {
+		return b.pools[assignIndex(size)].GetBuffer(size)
+	}
 	return b.AssignPool(size).GetBuffer(size)
 }
 
 // PutBuffer returns buf to an existing pool with matching capacity, if any.
 func (b *Buffers) PutBuffer(buf []byte) {
-	if p := b.poolForReturn(cap(buf)); p != nil {
+	var p *Pool
+	if capacity := cap(buf); capacity <= threshold {
+		p = b.pools[assignIndex(capacity)]
+	} else {
+		p = b.largePoolForReturn(capacity)
+	}
+	if p != nil {
 		p.PutBuffer(buf)
 	}
 }
 
-func (b *Buffers) poolForReturn(capacity int) *Pool {
-	if capacity <= threshold {
-		return b.pools[assignIndex(capacity)]
-	}
+func (b *Buffers) largePoolForReturn(capacity int) *Pool {
 	if capacity%b.pageSize != 0 {
 		return nil
 	}
