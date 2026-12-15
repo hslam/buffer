@@ -30,6 +30,9 @@ jobs:
     - name: Test
       run: go test -v ./...
 
+    - name: Test 386
+      run: GOARCH=386 go test ./...
+
     - name: Bench
       run: go test -v -run="none" -bench=.
 

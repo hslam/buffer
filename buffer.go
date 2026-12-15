@@ -35,6 +35,8 @@ const (
 type Buffers struct {
 	pageSize  int
 	pageShift uint // zero for page sizes that aren't powers of two
+	pageBase  uint // whole pages up to threshold
+	fastLimit uint // inclusive request limit for indexed lookups, clamped to MaxInt
 	pools     [numPools]*Pool
 	chunks    [numChunks]unsafe.Pointer // *poolChunk
 	overflow  sync.Map                  // aligned size -> *Pool beyond the indexed range
@@ -85,18 +87,32 @@ func (p *Pool) PutBuffer(buf []byte) {
 // Larger pages extend the indexed range but can leave more unused capacity
 // in buffers larger than 64 KiB. Each index chunk is allocated on first use.
 func NewBuffers(pageSize int) *Buffers {
+	b := new(Buffers)
+	b.init(pageSize)
+	return b
+}
+
+func (b *Buffers) init(pageSize int) {
 	if pageSize < minPageSize {
 		pageSize = minPageSize
 	}
-	b := &Buffers{pageSize: pageSize}
+	b.pageSize = pageSize
 	if pageSize&(pageSize-1) == 0 {
 		b.pageShift = uint(bits.TrailingZeros64(uint64(pageSize)))
+	}
+	b.pageBase = threshold / uint(pageSize)
+	// The last indexed page may exceed the largest representable request.
+	const maxInt = ^uint(0) >> 1
+	lastPage := b.pageBase + numChunks*poolsPerChunk
+	if lastPage > maxInt/uint(pageSize) {
+		b.fastLimit = maxInt
+	} else {
+		b.fastLimit = lastPage * uint(pageSize)
 	}
 	entries := new([numPools]poolEntry)
 	for i := range b.pools {
 		b.pools[i] = entries[i].initPool(smallPoolConfigs[i])
 	}
-	return b
 }
 
 // AssignPool assigns a fixed size bytes pool with the given size.
@@ -105,48 +121,48 @@ func (b *Buffers) AssignPool(size int) *Pool {
 	if size <= threshold {
 		return b.pools[assignIndex(size)]
 	}
-	return b.largePool(size, true)
+	index := b.largePoolIndex(size)
+	if uint(size-1) < b.fastLimit {
+		if p := b.lookupLargePool(index); p != nil {
+			return p
+		}
+	}
+	return b.largePool(index)
 }
 
-// largePool rounds requests up to a page boundary. When create is false,
-// size must be the exact capacity of an existing pool.
-func (b *Buffers) largePool(size int, create bool) *Pool {
-	const maxInt = int(^uint(0) >> 1)
-	alignedSize := size
-	// Subtract one so the first page boundary above threshold maps to slot zero.
-	var index int
-	if shift := b.pageShift; shift != 0 {
-		mask := b.pageSize - 1
-		if create {
-			// Adding the mask can overflow before we clear the low bits.
-			if size > maxInt-mask {
-				panic("buffer: aligned size overflows int")
-			}
-			alignedSize = (size + mask) &^ mask
-		} else if size&mask != 0 {
-			return nil
-		}
-		index = (alignedSize - threshold - 1) >> shift
+// largePoolIndex maps the page containing byte size-1 to a zero-based slot.
+// The caller must ensure size > threshold.
+func (b *Buffers) largePoolIndex(size int) uint {
+	var page uint
+	if b.pageShift != 0 {
+		page = uint(size-1) >> b.pageShift
 	} else {
-		if size%b.pageSize != 0 {
-			if !create {
-				return nil
-			}
-			// Round down first so we can check whether the next page fits.
-			alignedSize = size / b.pageSize * b.pageSize
-			if alignedSize > maxInt-b.pageSize {
-				panic("buffer: aligned size overflows int")
-			}
-			alignedSize += b.pageSize
-		}
-		index = (alignedSize - threshold - 1) / b.pageSize
+		page = uint(size-1) / uint(b.pageSize)
 	}
+	return page - b.pageBase
+}
+
+// lookupLargePool requires an index within the table.
+func (b *Buffers) lookupLargePool(index uint) *Pool {
+	chunk := (*poolChunk)(atomic.LoadPointer(&b.chunks[index/poolsPerChunk]))
+	if chunk == nil {
+		return nil
+	}
+	return (*Pool)(atomic.LoadPointer(&chunk[index%poolsPerChunk]))
+}
+
+// largePool finds or creates a pool for an empty slot or an index beyond the table.
+func (b *Buffers) largePool(index uint) *Pool {
+	const maxInt = int(^uint(0) >> 1)
+	// The page starts at or before size-1, but its end may overflow int.
+	alignedSize := int(index+b.pageBase) * b.pageSize
+	if alignedSize > maxInt-b.pageSize {
+		panic("buffer: aligned size overflows int")
+	}
+	alignedSize += b.pageSize
 	if index >= numChunks*poolsPerChunk {
 		if p, ok := b.overflow.Load(alignedSize); ok {
 			return p.(*Pool)
-		}
-		if !create {
-			return nil
 		}
 		p, _ := b.overflow.LoadOrStore(alignedSize, newPool(alignedSize))
 		return p.(*Pool)
@@ -155,9 +171,6 @@ func (b *Buffers) largePool(size int, create bool) *Pool {
 	chunkSlot := &b.chunks[index/poolsPerChunk]
 	chunk := (*poolChunk)(atomic.LoadPointer(chunkSlot))
 	if chunk == nil {
-		if !create {
-			return nil
-		}
 		chunk = new(poolChunk)
 		if !atomic.CompareAndSwapPointer(chunkSlot, nil, unsafe.Pointer(chunk)) {
 			chunk = (*poolChunk)(atomic.LoadPointer(chunkSlot))
@@ -165,7 +178,7 @@ func (b *Buffers) largePool(size int, create bool) *Pool {
 	}
 
 	slot := &chunk[index%poolsPerChunk]
-	if p := (*Pool)(atomic.LoadPointer(slot)); p != nil || !create {
+	if p := (*Pool)(atomic.LoadPointer(slot)); p != nil {
 		return p
 	}
 	p := newPool(alignedSize)
@@ -216,7 +229,15 @@ func (b *Buffers) GetBuffer(size int) []byte {
 	if size <= threshold {
 		return b.pools[assignIndex(size)].GetBuffer(size)
 	}
-	return b.largePool(size, true).GetBuffer(size)
+	index := b.largePoolIndex(size)
+	var p *Pool
+	if uint(size-1) < b.fastLimit {
+		p = b.lookupLargePool(index)
+	}
+	if p == nil {
+		p = b.largePool(index)
+	}
+	return p.GetBuffer(size)
 }
 
 // PutBuffer returns buf to an existing pool with matching capacity, if any.
@@ -224,16 +245,25 @@ func (b *Buffers) PutBuffer(buf []byte) {
 	var p *Pool
 	if capacity := cap(buf); capacity <= threshold {
 		p = b.pools[assignIndex(capacity)]
-	} else {
-		p = b.largePoolForReturn(capacity)
+	} else if uint(capacity-1) < b.fastLimit {
+		// Pool.PutBuffer checks the exact capacity before accepting the buffer.
+		p = b.lookupLargePool(b.largePoolIndex(capacity))
+	} else if !b.pageAligned(capacity) {
+		return
+	} else if pool, ok := b.overflow.Load(capacity); ok {
+		p = pool.(*Pool)
 	}
 	if p != nil {
 		p.PutBuffer(buf)
 	}
 }
 
-func (b *Buffers) largePoolForReturn(capacity int) *Pool {
-	return b.largePool(capacity, false)
+// Only page-aligned capacities can be keys in overflow.
+func (b *Buffers) pageAligned(capacity int) bool {
+	if b.pageShift != 0 {
+		return capacity&(b.pageSize-1) == 0
+	}
+	return b.pageSize != 0 && capacity%b.pageSize == 0
 }
 
 // assignIndex returns the small-pool index for size. The caller must ensure size <= threshold.

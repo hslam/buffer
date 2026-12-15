@@ -39,3 +39,62 @@ func TestBuffersReuseSmallPool(t *testing.T) {
 		t.Fatalf("reusing a 64 KiB buffer allocated %v times per round trip", allocs)
 	}
 }
+
+func TestBuffersReuseLargePool(t *testing.T) {
+	for _, tc := range []struct{ page, size int }{
+		{1024, threshold + 1},
+		{1500, 100003},
+		{2 * threshold, threshold + 1},
+		{8, threshold + 8*numChunks*poolsPerChunk},
+	} {
+		bs := NewBuffers(tc.page)
+		allocs := testing.AllocsPerRun(100, func() {
+			buf := bs.GetBuffer(tc.size)
+			bs.PutBuffer(buf[:0])
+		})
+		if allocs != 0 {
+			t.Errorf("page %d, size %d: got %v allocations per round trip, want 0", tc.page, tc.size, allocs)
+		}
+	}
+}
+
+func TestBuffersRejectUnalignedOverflowAllocs(t *testing.T) {
+	for _, page := range []int{8, 9} {
+		last := (threshold/page + numChunks*poolsPerChunk) * page
+		buf := make([]byte, last+1)
+		// Use a fresh instance each time so warm-up cannot hide the first lookup.
+		baseline := testing.AllocsPerRun(100, func() {
+			buffersSink = NewBuffers(page)
+		})
+		got := testing.AllocsPerRun(100, func() {
+			buffersSink = NewBuffers(page)
+			buffersSink.PutBuffer(buf[:0])
+		})
+		if got > baseline {
+			t.Errorf("page %d: rejecting an unaligned buffer added %v allocations", page, got-baseline)
+		}
+	}
+}
+
+// Check reuse directly because checkptr instrumentation can add allocations
+// to sync.Map lookups even when the buffer itself is reused.
+func TestBuffersReuseOverflowPool(t *testing.T) {
+	for _, page := range []int{8, 9} {
+		size := (threshold/page+numChunks*poolsPerChunk)*page + 1
+		bs := NewBuffers(page)
+		buf := bs.GetBuffer(size)
+		reused := false
+		for i := 0; i < 10; i++ {
+			first := &buf[0]
+			bs.PutBuffer(buf[:0])
+			buf = bs.GetBuffer(size)
+			if &buf[0] == first {
+				reused = true
+				break
+			}
+		}
+		if !reused {
+			t.Errorf("page %d: no buffer was reused beyond the indexed range", page)
+		}
+	}
+}
