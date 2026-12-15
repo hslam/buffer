@@ -49,6 +49,12 @@ type Pool struct {
 	pool *sync.Pool // stores *byte to avoid allocating a slice header on each Put
 }
 
+// poolEntry keeps both objects in one allocation. Copies of Pool share the cache.
+type poolEntry struct {
+	p     Pool
+	cache sync.Pool
+}
+
 // AlignedSize returns the aligned size.
 func (p *Pool) AlignedSize() int {
 	return p.size
@@ -82,9 +88,9 @@ func NewBuffers(pageSize int) *Buffers {
 		pageSize = minPageSize
 	}
 	b := &Buffers{pageSize: pageSize}
+	entries := new([numPools]poolEntry)
 	for i := range b.pools {
-		alignedSize := 1 << uint(i+minPoolShift)
-		b.pools[i] = newPool(alignedSize)
+		b.pools[i] = entries[i].initPool(smallPoolConfigs[i])
 	}
 	return b
 }
@@ -144,19 +150,40 @@ func (b *Buffers) largePool(alignedSize int, create bool) *Pool {
 	return p
 }
 
-func newPool(alignedSize int) *Pool {
-	// Allocate both objects together. Copies of Pool still share the same sync.Pool.
-	entry := new(struct {
-		p     Pool
-		cache sync.Pool
-	})
-	entry.p.size = alignedSize
-	entry.p.pool = &entry.cache
-	entry.cache.New = func() interface{} {
-		buf := make([]byte, alignedSize)
-		return &buf[0]
+// Each small size shares its New function across Buffers instances.
+var smallPoolConfigs = func() [numPools]poolConfig {
+	var configs [numPools]poolConfig
+	for i := range configs {
+		alignedSize := 1 << uint(i+minPoolShift)
+		configs[i] = newPoolConfig(alignedSize)
 	}
+	return configs
+}()
+
+type poolConfig struct {
+	size      int
+	newBuffer func() interface{}
+}
+
+func newPoolConfig(alignedSize int) poolConfig {
+	return poolConfig{
+		size: alignedSize,
+		newBuffer: func() interface{} {
+			buf := make([]byte, alignedSize)
+			return &buf[0]
+		},
+	}
+}
+
+func (entry *poolEntry) initPool(config poolConfig) *Pool {
+	entry.p.size = config.size
+	entry.p.pool = &entry.cache
+	entry.cache.New = config.newBuffer
 	return &entry.p
+}
+
+func newPool(alignedSize int) *Pool {
+	return new(poolEntry).initPool(newPoolConfig(alignedSize))
 }
 
 // GetBuffer returns a bytes from the pool with the given size.

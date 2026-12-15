@@ -31,6 +31,30 @@ func TestAssignPool(t *testing.T) {
 	}
 }
 
+func TestSmallPoolsIndependent(t *testing.T) {
+	first := NewBuffers(pageSize)
+	second := NewBuffers(2 * threshold)
+	seen := make(map[*sync.Pool]bool)
+	for i := range first.pools {
+		size := 1 << uint(i+minPoolShift)
+		for _, p := range []*Pool{first.pools[i], second.pools[i]} {
+			if p == nil || p.pool == nil || seen[p.pool] {
+				t.Fatalf("expected a distinct pool for size %d", size)
+			}
+			seen[p.pool] = true
+		}
+
+		a, b := first.GetBuffer(size), second.GetBuffer(size)
+		if cap(a) != size || cap(b) != size {
+			t.Fatalf("size %d: got capacities %d and %d", size, cap(a), cap(b))
+		}
+		a[size-1], b[size-1] = 1, 2
+		if a[size-1] != 1 || b[size-1] != 2 {
+			t.Fatalf("size %d: buffers from different instances share storage", size)
+		}
+	}
+}
+
 func TestChunkInitialization(t *testing.T) {
 	bs := NewBuffers(pageSize)
 	bs.PutBuffer(bs.GetBuffer(threshold))

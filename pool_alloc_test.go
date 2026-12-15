@@ -7,6 +7,16 @@ package buffer
 
 import "testing"
 
+func TestNewBuffersAllocs(t *testing.T) {
+	allocs := testing.AllocsPerRun(100, func() {
+		buffersSink = NewBuffers(pageSize)
+	})
+	// One allocation for Buffers and one for all small pools.
+	if allocs > 2 {
+		t.Fatalf("NewBuffers allocated %v times, want at most 2", allocs)
+	}
+}
+
 // The race detector makes sync.Pool randomly discard buffers.
 func TestPoolReuseAllocs(t *testing.T) {
 	p := NewBuffers(pageSize).AssignPool(64 << 10)
