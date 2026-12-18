@@ -45,7 +45,10 @@ func TestBuffersReuseLargePool(t *testing.T) {
 		{1024, threshold + 1},
 		{1500, 100003},
 		{2 * threshold, threshold + 1},
-		{8, threshold + 8*numChunks*poolsPerChunk},
+		{8, threshold + 8*poolsPerTable},
+		{8, threshold + 8*poolsPerTable + 1},
+		{8, (4 << 20) + 1}, // fourth table
+		{9, (threshold/9+poolsPerTable)*9 + 1},
 	} {
 		bs := NewBuffers(tc.page)
 		allocs := testing.AllocsPerRun(100, func() {
@@ -60,14 +63,14 @@ func TestBuffersReuseLargePool(t *testing.T) {
 
 func TestBuffersRejectUnalignedOverflowAllocs(t *testing.T) {
 	for _, page := range []int{8, 9} {
-		last := (threshold/page + numChunks*poolsPerChunk) * page
+		last := int(newTwoTableBuffers(page).tables[1].limit)
 		buf := make([]byte, last+1)
 		// Use a fresh instance each time so warm-up cannot hide the first lookup.
 		baseline := testing.AllocsPerRun(100, func() {
-			buffersSink = NewBuffers(page)
+			buffersSink = newTwoTableBuffers(page)
 		})
 		got := testing.AllocsPerRun(100, func() {
-			buffersSink = NewBuffers(page)
+			buffersSink = newTwoTableBuffers(page)
 			buffersSink.PutBuffer(buf[:0])
 		})
 		if got > baseline {
@@ -80,8 +83,8 @@ func TestBuffersRejectUnalignedOverflowAllocs(t *testing.T) {
 // to sync.Map lookups even when the buffer itself is reused.
 func TestBuffersReuseOverflowPool(t *testing.T) {
 	for _, page := range []int{8, 9} {
-		size := (threshold/page+numChunks*poolsPerChunk)*page + 1
-		bs := NewBuffers(page)
+		bs := newTwoTableBuffers(page)
+		size := int(bs.tables[1].limit) + 1
 		buf := bs.GetBuffer(size)
 		reused := false
 		for i := 0; i < 10; i++ {

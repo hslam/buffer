@@ -4,6 +4,8 @@
 package buffer
 
 import (
+	"math/bits"
+	"math/rand"
 	"runtime"
 	"sync"
 	"testing"
@@ -11,8 +13,8 @@ import (
 
 func TestAssignPool(t *testing.T) {
 	buffers := NewBuffers(0)
-	if buffers.pageSize != minPageSize {
-		t.Errorf("should be %d, but got %d", minPageSize, buffers.pageSize)
+	if buffers.tables[0].pageSize != minPageSize {
+		t.Errorf("should be %d, but got %d", minPageSize, buffers.tables[0].pageSize)
 	}
 	if buffers.AssignPool(threshold) != buffers.pools[len(buffers.pools)-1] {
 		t.Fatalf("expected size %d to use the last small pool", threshold)
@@ -58,24 +60,41 @@ func TestSmallPoolsIndependent(t *testing.T) {
 func TestChunkInitialization(t *testing.T) {
 	bs := NewBuffers(pageSize)
 	bs.PutBuffer(bs.GetBuffer(threshold))
-	for i := range bs.chunks {
-		if defaultBuffers.chunks[i] == nil {
-			t.Fatalf("default chunk %d is missing", i)
-		}
-		if bs.chunks[i] != nil {
-			t.Fatalf("new chunk %d already exists", i)
+	for i := range bs.tables {
+		for j, chunk := range bs.tables[i].chunks {
+			if i == 0 && defaultBuffers.tables[i].chunks[j] == nil {
+				t.Fatalf("default chunk %d is missing", j)
+			}
+			if chunk != nil {
+				t.Fatalf("new table %d chunk %d already exists", i, j)
+			}
 		}
 	}
 }
 
+// Keep overflow buffers small enough to allocate in tests.
+func newTwoTableBuffers(page int) *Buffers {
+	bs := NewBuffers(page)
+	for i := 2; i < len(bs.tables); i++ {
+		bs.tables[i] = poolTable{}
+	}
+	return bs
+}
+
 func TestConcurrentAssignPool(t *testing.T) {
-	bs := NewBuffers(pageSize)
-	const first = threshold + pageSize
+	// With 8-byte pages all eight tables fit even on 32-bit systems.
+	const page = 8
+	bs := NewBuffers(page)
+	const first = threshold + page
+	const second = threshold + poolsPerTable*page + 4*page
 	sizes := [...]int{
 		first,
-		first + pageSize,
-		first + poolsPerChunk*pageSize,
-		first + numChunks*poolsPerChunk*pageSize,
+		first + page,
+		first + poolsPerChunk*page,
+		second,
+		second + poolsPerChunk*4*page,
+		int(bs.tables[numTables-1].limit),
+		int(bs.tables[numTables-1].limit) + page,
 	}
 	var pools [4 * len(sizes)]*Pool
 	var wg sync.WaitGroup
@@ -97,53 +116,56 @@ func TestConcurrentAssignPool(t *testing.T) {
 			t.Fatalf("concurrent requests for size %d did not retain the same pool", size)
 		}
 	}
-	for i := range bs.chunks {
-		if i > 1 && bs.chunks[i] != nil {
+	for i := range bs.tables[0].chunks {
+		if i > 1 && bs.tables[0].chunks[i] != nil {
 			t.Fatalf("unused chunk %d was initialized", i)
 		}
 	}
 }
 
 func TestAssignPoolPageSizes(t *testing.T) {
-	const slots = numChunks * poolsPerChunk
-	// A 1500-byte page does not divide the small-pool threshold evenly.
-	for _, page := range []int{minPageSize, 512, pageSize - 1, pageSize, pageSize + 1, 1500, 4096, threshold, 2 * threshold} {
-		bs := NewBuffers(page)
-		firstAlignedSize := (threshold/page + 1) * page
-
-		// Create every pool, including two overflow entries, with an unaligned request.
-		pools := make([]*Pool, slots+2)
-		for i := range pools {
-			alignedSize := firstAlignedSize + i*page
-			pools[i] = bs.AssignPool(alignedSize - 1)
-		}
-		for i, chunk := range bs.chunks {
-			if chunk == nil {
-				t.Fatalf("page %d: chunk %d was not initialized", page, i)
+	const maxInt = int(^uint(0) >> 1)
+	// 1500 doesn't divide the threshold evenly. With 1600-byte pages,
+	// the third table needs a larger tableBias than the first two.
+	for _, initial := range []int{minPageSize, 512, pageSize - 1, pageSize, pageSize + 1, 1500, 1600, 4096, threshold, 2 * threshold} {
+		bs := NewBuffers(initial)
+		page, last := initial, threshold
+		for i := range bs.tables {
+			table := &bs.tables[i]
+			if table.pageSize != page {
+				t.Fatalf("initial page %d, table %d: got page %d, want %d", initial, i, table.pageSize, page)
 			}
-		}
-
-		firstSize := threshold + 1
-		for i, p := range pools {
-			alignedSize := firstAlignedSize + i*page
-			if got := p.AlignedSize(); got != alignedSize {
-				t.Fatalf("page %d, index %d: got capacity %d, want %d", page, i, got, alignedSize)
-			}
-			for _, size := range []int{firstSize, alignedSize - 1, alignedSize} {
-				if bs.AssignPool(size) != p {
-					t.Fatalf("page %d: request %d did not reuse the pool for capacity %d", page, size, alignedSize)
+			// The next page may start before the preceding table ends.
+			alignedSize := last / page * page
+			for slot := 0; slot < poolsPerTable && alignedSize <= maxInt-page; slot++ {
+				first := last + 1
+				alignedSize += page
+				p := bs.AssignPool(first)
+				if p.AlignedSize() != alignedSize || bs.AssignPool(alignedSize) != p {
+					t.Fatalf("page %d: requests %d through %d should use the same pool", page, first, alignedSize)
 				}
-			}
-			if i < slots {
-				chunk := (*poolChunk)(bs.chunks[i/poolsPerChunk])
-				if (*Pool)(chunk[i%poolsPerChunk]) != p {
-					t.Fatalf("page %d: expected capacity %d at index %d", page, alignedSize, i)
+				chunk := (*poolChunk)(table.chunks[slot/poolsPerChunk])
+				if chunk == nil || (*Pool)(chunk[slot%poolsPerChunk]) != p {
+					t.Fatalf("page %d: expected capacity %d at table %d slot %d", page, alignedSize, i, slot)
 				}
+				if _, ok := bs.overflow.Load(alignedSize); ok {
+					t.Fatalf("page %d: unexpected overflow placement for capacity %d", page, alignedSize)
+				}
+				last = alignedSize
 			}
-			if got, ok := bs.overflow.Load(alignedSize); ok != (i >= slots) || ok && got != p {
-				t.Fatalf("page %d, index %d: unexpected overflow placement for capacity %d", page, i, alignedSize)
+			if table.limit != uint(last) {
+				t.Fatalf("page %d: table %d limit %d, want %d", page, i, table.limit, last)
 			}
-			firstSize = alignedSize + 1
+			if last > maxInt-page {
+				break
+			}
+			page *= 4
+		}
+		if last <= maxInt-initial {
+			p := bs.AssignPool(last + 1)
+			if got, ok := bs.overflow.Load(last + initial); !ok || got != p || bs.AssignPool(last+initial) != p {
+				t.Fatalf("page %d: request %d should use the overflow map", initial, last+1)
+			}
 		}
 	}
 }
@@ -156,11 +178,11 @@ func TestLargePoolLookup(t *testing.T) {
 	}
 	for _, page := range pages {
 		bs := NewBuffers(page)
+		table := &bs.tables[0]
 		// Walk the pages without multiplying the slot count by a huge page size.
 		alignedSize := threshold / page * page
-		for i := 0; i < numChunks*poolsPerChunk; i++ {
+		for i := 0; i < poolsPerTable; i++ {
 			if alignedSize > maxInt-page {
-				alignedSize = maxInt
 				break
 			}
 			first := alignedSize + 1
@@ -168,29 +190,92 @@ func TestLargePoolLookup(t *testing.T) {
 				first = threshold + 1
 			}
 			alignedSize += page
-			if uint(alignedSize) > bs.fastLimit {
-				t.Fatalf("page %d: capacity %d exceeds fast limit %d", page, alignedSize, bs.fastLimit)
+			if uint(alignedSize) > table.limit {
+				t.Fatalf("page %d: capacity %d exceeds table limit %d", page, alignedSize, table.limit)
 			}
-			index := bs.largePoolIndex(first)
-			if index != uint(i) || bs.largePoolIndex(alignedSize) != uint(i) {
+			index := table.largePoolIndex(first)
+			if index != uint(i) || table.largePoolIndex(alignedSize) != uint(i) {
 				t.Fatalf("page %d: requests %d through %d should map to slot %d", page, first, alignedSize, i)
 			}
-			if bs.lookupLargePool(index) != nil {
+			if table.lookupLargePool(index) != nil {
 				t.Fatalf("page %d: expected an empty slot for %d", page, first)
 			}
 			p := bs.AssignPool(first)
-			if p.size != alignedSize || bs.lookupLargePool(index) != p || bs.AssignPool(alignedSize) != p {
+			if p.size != alignedSize || table.lookupLargePool(index) != p || bs.AssignPool(alignedSize) != p {
 				t.Fatalf("page %d: requests %d through %d should use the same pool", page, first, alignedSize)
 			}
 		}
-		if bs.fastLimit != uint(alignedSize) {
-			t.Fatalf("page %d: fast limit %d, want %d", page, bs.fastLimit, alignedSize)
+		if table.limit != uint(alignedSize) {
+			t.Fatalf("page %d: table limit %d, want %d", page, table.limit, alignedSize)
 		}
-		if alignedSize <= maxInt-page {
-			p := bs.AssignPool(alignedSize + 1)
-			if got, ok := bs.overflow.Load(alignedSize + page); !ok || got != p {
-				t.Fatalf("page %d: request %d should use the overflow map", page, alignedSize+1)
+	}
+}
+
+func TestDefaultTableLimits(t *testing.T) {
+	const MiB = 1 << 20
+	limits := []int64{
+		8*MiB + threshold, 40*MiB + threshold, 168*MiB + threshold, 680*MiB + threshold,
+		2728 * MiB, 10920 * MiB, 43688 * MiB, 174752 * MiB,
+	}
+	if bits.UintSize == 32 {
+		limits = limits[:5]
+		limits[4] = 2048*MiB - 256*1024
+	}
+	bs := NewBuffers(pageSize)
+	for i, limit := range limits {
+		if got := int64(bs.tables[i].limit); got != limit {
+			t.Fatalf("table %d: limit %d, want %d", i, got, limit)
+		}
+	}
+	last := int(limits[len(limits)-1])
+	if bs.table(last+1) != nil {
+		t.Fatalf("request %d should use the overflow map", last+1)
+	}
+}
+
+func TestTableMatchesLinearScan(t *testing.T) {
+	const maxInt = int(^uint(0) >> 1)
+	rng := rand.New(rand.NewSource(1))
+	for _, page := range []int{minPageSize, 9, pageSize, 1500, 1600, 1 << 30, maxInt} {
+		bs := NewBuffers(page)
+		check := func(size int) {
+			got := bs.table(size)
+			for i := range bs.tables {
+				if uint(size) <= bs.tables[i].limit {
+					if got != &bs.tables[i] {
+						t.Fatalf("page %d: request %d should use table %d", page, size, i)
+					}
+					return
+				}
 			}
+			if got != nil {
+				t.Fatalf("page %d: request %d should use the overflow map", page, size)
+			}
+		}
+
+		// bits.Len changes at powers of two.
+		for size := 2 * threshold; size > 0; size <<= 1 {
+			check(size - 1)
+			check(size)
+			check(size + 1)
+		}
+		// Sample each table separately so even small ranges are covered.
+		start := threshold
+		for i := range bs.tables {
+			limit := int(bs.tables[i].limit)
+			if limit == 0 {
+				break
+			}
+			check(start + 1)
+			check(limit)
+			for j := 0; j < 100; j++ {
+				check(start + 1 + rng.Intn(limit-start))
+			}
+			start = limit
+		}
+		if start < maxInt {
+			check(start + 1)
+			check(maxInt)
 		}
 	}
 }
@@ -209,7 +294,8 @@ func testAssignPoolAlignmentLimit(t *testing.T, page int) {
 	t.Helper()
 	maxInt := int(^uint(0) >> 1)
 	bs := NewBuffers(page)
-	lastPage := maxInt - maxInt%bs.pageSize
+	table := &bs.tables[0]
+	lastPage := maxInt - maxInt%table.pageSize
 	for _, size := range []int{lastPage - 1, lastPage} {
 		if got := bs.AssignPool(size).AlignedSize(); got != lastPage {
 			t.Fatalf("page %d: AssignPool(%d) aligned to %d, want %d", page, size, got, lastPage)
@@ -218,7 +304,7 @@ func testAssignPoolAlignmentLimit(t *testing.T, page int) {
 	if lastPage == maxInt {
 		return
 	}
-	if bs.largePoolIndex(lastPage+1) == bs.largePoolIndex(lastPage) {
+	if table.largePoolIndex(lastPage+1) == table.largePoolIndex(lastPage) {
 		t.Fatalf("page %d: capacity %d mapped to the last full page", page, lastPage+1)
 	}
 
@@ -250,7 +336,8 @@ func TestBuffersRoundTrip(t *testing.T) {
 			if cap(buf) <= threshold {
 				p = bs.pools[assignIndex(cap(buf))]
 			} else {
-				p = bs.lookupLargePool(bs.largePoolIndex(cap(buf)))
+				table := bs.table(cap(buf))
+				p = table.lookupLargePool(table.largePoolIndex(cap(buf)))
 			}
 			if p != bs.AssignPool(size) {
 				t.Fatalf("page %d: buffer with capacity %d should return to the pool for request %d", page, cap(buf), size)
@@ -285,8 +372,8 @@ func TestPoolPutBufferOversized(t *testing.T) {
 func TestBuffersPutBufferUnaligned(t *testing.T) {
 	bs := NewBuffers(1024)
 	bs.PutBuffer(make([]byte, 70000))
-	for i := range bs.chunks {
-		if bs.chunks[i] != nil {
+	for i := range bs.tables[0].chunks {
+		if bs.tables[0].chunks[i] != nil {
 			t.Fatalf("returning an unaligned buffer created a pool in chunk %d", i)
 		}
 	}
@@ -296,9 +383,10 @@ func TestBuffersPutBufferUnaligned(t *testing.T) {
 		{1024, 70000},
 		{1500, 70000},
 		{2 * threshold, 70000},
-		{8, threshold + 8*numChunks*poolsPerChunk + 1},
+		{8, threshold + 8*poolsPerTable + 1},
+		{8, threshold + (8+32)*poolsPerTable + 1},
 	} {
-		bs := NewBuffers(tc.page)
+		bs := newTwoTableBuffers(tc.page)
 		p := bs.AssignPool(tc.capacity)
 		buf := make([]byte, p.size)
 		bs.PutBuffer(buf[:0:tc.capacity])
@@ -316,20 +404,33 @@ func TestBuffersPutBufferDoesNotCreatePool(t *testing.T) {
 
 	const page = 8
 	const first = threshold + page
-	bs := NewBuffers(page)
+	bs := newTwoTableBuffers(page)
+	table := &bs.tables[0]
 
 	bs.PutBuffer(make([]byte, first))
-	if bs.chunks[0] != nil {
+	if table.chunks[0] != nil {
 		t.Error("returning an unknown capacity created a chunk")
 	}
 
 	bs.AssignPool(first)
 	bs.PutBuffer(make([]byte, first+page))
-	if bs.lookupLargePool(bs.largePoolIndex(first+page)) != nil {
+	if table.lookupLargePool(table.largePoolIndex(first+page)) != nil {
 		t.Error("returning an unknown capacity created a pool in an existing chunk")
 	}
 
-	const overflow = first + numChunks*poolsPerChunk*page
+	table = &bs.tables[1]
+	second := int(bs.tables[0].limit) + table.pageSize
+	bs.PutBuffer(make([]byte, second))
+	if table.chunks[0] != nil {
+		t.Error("returning an unknown capacity created a chunk in the second table")
+	}
+	bs.AssignPool(second)
+	bs.PutBuffer(make([]byte, second+table.pageSize))
+	if table.lookupLargePool(1) != nil {
+		t.Error("returning an unknown capacity created a pool in the second table")
+	}
+
+	overflow := int(table.limit) + page
 	bs.PutBuffer(make([]byte, overflow))
 	if _, ok := bs.overflow.Load(overflow); ok {
 		t.Error("returning an unknown capacity created an overflow pool")
