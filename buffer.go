@@ -61,7 +61,8 @@ func (t *poolTable) init(pageSize int, start uint) {
 func (t *poolTable) largePoolIndex(size int) uint {
 	var page uint
 	if t.pageShift != 0 {
-		page = uint(size-1) >> t.pageShift
+		// pageShift is below bits.UintSize, so masking it lets Go omit the shift count check.
+		page = uint(size-1) >> (t.pageShift & (bits.UintSize - 1))
 	} else {
 		page = uint(size-1) / uint(t.pageSize)
 	}
@@ -211,15 +212,10 @@ func (b *Buffers) init(pageSize int) {
 	}
 }
 
-// table returns the table for a request above threshold, or nil for overflow.
-func (b *Buffers) table(size int) *poolTable {
-	first := &b.tables[0]
-	if uint(size) <= first.limit {
-		return first
-	}
-	if uint(size) <= b.tables[1].limit {
-		return &b.tables[1]
-	}
+// nextTable returns the table for size, or nil for overflow.
+// The caller must first rule out tables 0 and 1.
+// Checking both limits inline avoids a nil table check when either table fits.
+func (b *Buffers) nextTable(size int) *poolTable {
 	// Skip tables that cannot cover this bit length, then check exact limits.
 	i := (bits.Len(uint(size)) - b.tableBias) >> 1
 	if i < 2 {
@@ -240,9 +236,15 @@ func (b *Buffers) AssignPool(size int) *Pool {
 	if size <= threshold {
 		return b.pools[assignIndex(size)]
 	}
-	t := b.table(size)
-	if t == nil {
-		return b.overflowPool(size)
+	t := &b.tables[0]
+	if uint(size) > t.limit {
+		t = &b.tables[1]
+		if uint(size) > t.limit {
+			t = b.nextTable(size)
+			if t == nil {
+				return b.overflowPool(size)
+			}
+		}
 	}
 	index := t.largePoolIndex(size)
 	if p := t.lookupLargePool(index); p != nil {
@@ -302,9 +304,15 @@ func (b *Buffers) GetBuffer(size int) []byte {
 	if size <= threshold {
 		return b.pools[assignIndex(size)].GetBuffer(size)
 	}
-	t := b.table(size)
-	if t == nil {
-		return b.overflowPool(size).GetBuffer(size)
+	t := &b.tables[0]
+	if uint(size) > t.limit {
+		t = &b.tables[1]
+		if uint(size) > t.limit {
+			t = b.nextTable(size)
+			if t == nil {
+				return b.overflowPool(size).GetBuffer(size)
+			}
+		}
 	}
 	index := t.largePoolIndex(size)
 	p := t.lookupLargePool(index)
@@ -319,8 +327,11 @@ func (b *Buffers) PutBuffer(buf []byte) {
 	var p *Pool
 	if capacity := cap(buf); capacity <= threshold {
 		p = b.pools[assignIndex(capacity)]
-	} else if t := b.table(capacity); t != nil {
-		// Pool.PutBuffer checks the exact capacity before accepting the buffer.
+	} else if t := &b.tables[0]; uint(capacity) <= t.limit {
+		p = t.lookupLargePool(t.largePoolIndex(capacity))
+	} else if t := &b.tables[1]; uint(capacity) <= t.limit {
+		p = t.lookupLargePool(t.largePoolIndex(capacity))
+	} else if t := b.nextTable(capacity); t != nil {
 		p = t.lookupLargePool(t.largePoolIndex(capacity))
 	} else if !b.tables[0].pageAligned(capacity) {
 		return
@@ -328,16 +339,27 @@ func (b *Buffers) PutBuffer(buf []byte) {
 		p = pool.(*Pool)
 	}
 	if p != nil {
+		// Pool.PutBuffer checks the exact capacity before accepting the buffer.
 		p.PutBuffer(buf)
 	}
 }
 
 // assignIndex returns the small-pool index for size. The caller must ensure size <= threshold.
+// Nonpositive sizes use pool 0.
 func assignIndex(size int) uint {
-	if size <= 1<<minPoolShift {
-		return 0
+	var offset uint
+	if size > 0 {
+		offset = uint(size - 1)
 	}
-	return uint(bits.Len(uint(size-1)) - minPoolShift)
+	// Pool i holds 8 << i bytes. Shifting the offset by minPoolShift gives
+	// the zero-based index of the last 8-byte block. Its bit length gives
+	// the index of the smallest pool that fits the request.
+	if thresholdShift <= 16 {
+		// With a 64 KiB limit, uint16 holds every offset and lets Go
+		// omit the bounds check on b.pools.
+		return uint(bits.Len16(uint16(offset) >> minPoolShift))
+	}
+	return uint(bits.Len(offset >> minPoolShift))
 }
 
 var defaultBuffers = newDefaultBuffers()

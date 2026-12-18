@@ -16,6 +16,11 @@ func TestAssignPool(t *testing.T) {
 	if buffers.tables[0].pageSize != minPageSize {
 		t.Errorf("should be %d, but got %d", minPageSize, buffers.tables[0].pageSize)
 	}
+	for _, size := range []int{-int(^uint(0)>>1) - 1, -1, 0, 1, 1 << minPoolShift} {
+		if buffers.AssignPool(size) != buffers.pools[0] {
+			t.Fatalf("expected size %d to use the first small pool", size)
+		}
+	}
 	if buffers.AssignPool(threshold) != buffers.pools[len(buffers.pools)-1] {
 		t.Fatalf("expected size %d to use the last small pool", threshold)
 	}
@@ -228,7 +233,7 @@ func TestDefaultTableLimits(t *testing.T) {
 		}
 	}
 	last := int(limits[len(limits)-1])
-	if bs.table(last+1) != nil {
+	if bs.nextTable(last+1) != nil {
 		t.Fatalf("request %d should use the overflow map", last+1)
 	}
 }
@@ -239,16 +244,17 @@ func TestTableMatchesLinearScan(t *testing.T) {
 	for _, page := range []int{minPageSize, 9, pageSize, 1500, 1600, 1 << 30, maxInt} {
 		bs := NewBuffers(page)
 		check := func(size int) {
-			got := bs.table(size)
 			for i := range bs.tables {
-				if uint(size) <= bs.tables[i].limit {
-					if got != &bs.tables[i] {
+				table := &bs.tables[i]
+				if uint(size) <= table.limit {
+					p := bs.AssignPool(size)
+					if table.lookupLargePool(table.largePoolIndex(size)) != p {
 						t.Fatalf("page %d: request %d should use table %d", page, size, i)
 					}
 					return
 				}
 			}
-			if got != nil {
+			if bs.nextTable(size) != nil {
 				t.Fatalf("page %d: request %d should use the overflow map", page, size)
 			}
 		}
@@ -336,7 +342,8 @@ func TestBuffersRoundTrip(t *testing.T) {
 			if cap(buf) <= threshold {
 				p = bs.pools[assignIndex(cap(buf))]
 			} else {
-				table := bs.table(cap(buf))
+				// The only large request here, threshold+1 bytes, maps to slot 0 of table 0.
+				table := &bs.tables[0]
 				p = table.lookupLargePool(table.largePoolIndex(cap(buf)))
 			}
 			if p != bs.AssignPool(size) {
