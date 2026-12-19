@@ -6,7 +6,6 @@ package buffer
 import (
 	"math/bits"
 	"math/rand"
-	"runtime"
 	"sync"
 	"testing"
 )
@@ -445,21 +444,6 @@ func TestBuffersPutBufferDoesNotCreatePool(t *testing.T) {
 }
 
 var buffersSink *Buffers
-
-func BenchmarkNewBuffers(b *testing.B) {
-	b.Run("Local", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			runtime.KeepAlive(NewBuffers(pageSize))
-		}
-	})
-	b.Run("Retained", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			buffersSink = NewBuffers(pageSize)
-		}
-	})
-}
 
 func BenchmarkAssignPool(b *testing.B) {
 	bs := NewBuffers(1024)
