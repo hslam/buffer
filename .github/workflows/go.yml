@@ -39,4 +39,38 @@ jobs:
     - name: Coverage
       run: |
         go test -coverprofile=coverage.txt -covermode=atomic
-        bash <(curl -s https://codecov.io/bash)
+
+    - name: Save coverage report
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: coverage
+        path: coverage.txt
+        if-no-files-found: error
+        retention-days: 1
+
+  codecov:
+    name: Upload coverage
+    needs: build
+    if: github.actor != 'dependabot[bot]' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+    - name: Check out code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+
+    - name: Download coverage report
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: coverage
+
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+      with:
+        files: ./coverage.txt
+        disable_search: true
+        fail_ci_if_error: true
+        use_oidc: true
